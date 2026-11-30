@@ -103,6 +103,10 @@ export const apiFetch = async (endpoint, options = {}) => {
     }
   }
 
+  if (isLocal && lastError?.message === "Failed to fetch") {
+    throw new Error("Unable to reach the backend server. Please ensure the HRMS server is running on port 5001.");
+  }
+
   throw lastError || new Error(`Failed to fetch ${endpoint}`);
 };
 
@@ -260,6 +264,34 @@ export const registerUser = async (name, department, programType, email, passwor
   localStorage.setItem("att_current_user", JSON.stringify(user));
   window.dispatchEvent(new Event("local-auth-updated"));
   return user;
+};
+
+export const registerWorkspace = async (workspaceData) => {
+  const res = await apiFetch("/auth/register-workspace", {
+    method: "POST",
+    body: JSON.stringify(workspaceData)
+  });
+
+  if (res.token) {
+    localStorage.setItem("att_auth_token", res.token);
+  }
+
+  const meta = res.user?.metadata && typeof res.user?.metadata === "object" ? res.user.metadata : {};
+  const empId = res.user?.employeeId || res.user?.employee_id || meta.employeeId || meta.employee_id || "ADMIN-01";
+
+  const user = {
+    ...res.user,
+    ...meta,
+    uid: res.user?.id || res.id,
+    id: res.user?.id || res.id,
+    employeeId: empId,
+    employee_id: empId,
+    companyId: res.user?.company_id || res.user?.companyId || res.company?.id || ""
+  };
+
+  localStorage.setItem("att_current_user", JSON.stringify(user));
+  window.dispatchEvent(new Event("local-auth-updated"));
+  return { user, company: res.company };
 };
 
 export const logoutUser = async () => {
