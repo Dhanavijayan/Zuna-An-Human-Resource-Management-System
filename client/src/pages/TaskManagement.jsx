@@ -272,7 +272,7 @@ export default function TaskManagement() {
     };
   };
 
-  // Helper: Format next progress report countdown (Enforces 5-minute cycle, 10-minute absence penalty)
+  // Helper: Format next progress report countdown (30-minute reporting interval, 30-minute overdue grace, 60-minute absent deadline)
   const getNextReportDue = (task) => {
     if (!task) return null;
     const isCompleted = task.status === "completed" || task.status === "Completed" || task.completed;
@@ -284,40 +284,55 @@ export default function TaskManagement() {
       return null;
     }
     const todayStr = new Date().toISOString().split("T")[0];
+    const todayDateStr = new Date().toDateString();
     const sessionKey = `hourly_cycle_${task.id}_${todayStr}`;
-    let baseTime = null;
+    const candidateTimes = [];
 
-    // 1. If a report was submitted today for this specific task, count 5 mins from that report:
+    // 1. If a report was submitted today for this specific task, include that timestamp
     const lastReport = task.lastReportedAt || task.last_reported_at;
     if (lastReport) {
       const repTime = new Date(lastReport).getTime();
-      const isToday = new Date().toDateString() === new Date(repTime).toDateString();
-      if (isToday) {
-        baseTime = repTime;
+      if (!isNaN(repTime) && new Date(repTime).toDateString() === todayDateStr) {
+        candidateTimes.push(repTime);
       }
     }
 
-    // 2. Check localStorage if this specific task was submitted today in this browser session
-    if (!baseTime) {
-      const stored = localStorage.getItem(sessionKey);
-      if (stored) {
-        const storedTime = parseInt(stored, 10);
-        if (!isNaN(storedTime) && new Date().toDateString() === new Date(storedTime).toDateString()) {
-          baseTime = storedTime;
+    // 2. Also inspect fetched hourly reports for this task submitted today
+    if (Array.isArray(allHourlyReports) && allHourlyReports.length > 0) {
+      for (const r of allHourlyReports) {
+        if ((r.taskId === task.id || r.task_id === task.id) && (r.createdAt || r.created_at || r.timestamp)) {
+          const rTime = new Date(r.createdAt || r.created_at || r.timestamp).getTime();
+          if (!isNaN(rTime) && new Date(rTime).toDateString() === todayDateStr) {
+            candidateTimes.push(rTime);
+          }
         }
       }
     }
 
-    // 3. If task was explicitly unlocked or extended by admin, baseline from that timestamp
-    const meta = (task.metadata && typeof task.metadata === 'object') ? task.metadata : {};
-    const unlockTime = meta.unlockedAt ? new Date(meta.unlockedAt).getTime() : 0;
-    const extendTime = meta.extendedAt ? new Date(meta.extendedAt).getTime() : 0;
-    const adminActionTime = Math.max(unlockTime, extendTime);
-    if (adminActionTime > 0) {
-      baseTime = adminActionTime;
+    // 3. Check localStorage if this specific task was submitted today in this browser session
+    const stored = localStorage.getItem(sessionKey);
+    if (stored) {
+      const storedTime = parseInt(stored, 10);
+      if (!isNaN(storedTime) && new Date(storedTime).toDateString() === todayDateStr) {
+        candidateTimes.push(storedTime);
+      }
     }
 
-    // 4. Fallback to this specific task's own assignment time
+    // 4. If task was unlocked or extended by admin today, include that timestamp (never overwrite newer reports)
+    const rawMeta = task.metadata;
+    const meta = (rawMeta && typeof rawMeta === "object")
+      ? rawMeta
+      : (typeof rawMeta === "string" ? (() => { try { return JSON.parse(rawMeta); } catch { return {}; } })() : {});
+    const unlockTime = meta.unlockedAt ? new Date(meta.unlockedAt).getTime() : 0;
+    const extendTime = meta.extendedAt ? new Date(meta.extendedAt).getTime() : 0;
+    const adminActionTime = Math.max(isNaN(unlockTime) ? 0 : unlockTime, isNaN(extendTime) ? 0 : extendTime);
+    if (adminActionTime > 0 && new Date(adminActionTime).toDateString() === todayDateStr) {
+      candidateTimes.push(adminActionTime);
+    }
+
+    let baseTime = candidateTimes.length > 0 ? Math.max(...candidateTimes) : null;
+
+    // 5. Fallback to this specific task's own assignment time
     if (!baseTime) {
       const assignTime = task.assignedAt || task.assigned_at || task.createdAt || task.created_at;
       if (assignTime) {
@@ -327,7 +342,15 @@ export default function TaskManagement() {
 
     if (!baseTime || isNaN(baseTime)) return null;
 
-    const nextDue = baseTime + 5 * 60 * 1000; // 5 minutes cycle
+    // Timing Configuration:
+    // Period 1 (0 to 30 min): 30-minute reporting timer. Status: Report Due / Next report in Xm Ys.
+    // Period 2 (30 to 60 min): 30-minute overdue grace period. Status: OVERDUE / Report overdue by Xm (Ym until Absent).
+    // Period 3 (After 60 min): Total 60-minute deadline reached. Status: Locked (Absent Penalty).
+    const REPORTING_INTERVAL_MS = 30 * 60 * 1000;
+    const TOTAL_DEADLINE_MS = 60 * 60 * 1000;
+
+    const nextDue = baseTime + REPORTING_INTERVAL_MS;
+    const absentDeadline = baseTime + TOTAL_DEADLINE_MS;
     const diff = nextDue - now;
 
     const isRecordLocked = Boolean(
@@ -336,20 +359,42 @@ export default function TaskManagement() {
     );
 
     if (isRecordLocked) {
-      return { isOverdue: true, isLocked: true, text: "Locked (Absent Penalty)" };
+      return { isOverdue: true, isLocked: true, status: "ABSENT", text: "Locked (Absent Penalty)" };
     }
 
     if (diff <= 0) {
-      const overdueMins = Math.floor(Math.abs(diff) / 60000);
-      if (overdueMins >= 5) {
-        return { isOverdue: true, isLocked: true, text: "Locked (Absent Penalty)" };
+      const overdueMs = Math.abs(diff);
+      const overdueMins = Math.floor(overdueMs / 60000);
+
+      // After 60 minutes: Automatically marked Absent / Locked
+      if (now >= absentDeadline || overdueMins >= 30) {
+        return { isOverdue: true, isLocked: true, status: "ABSENT", text: "Locked (Absent Penalty)" };
       }
-      return { isOverdue: true, isLocked: false, text: `Report overdue by ${overdueMins}m` };
+
+      // During additional 30-minute overdue grace period:
+      // Report status is OVERDUE, but employee CAN still submit! Attendance is NOT marked Absent yet!
+      const remainingGraceMs = Math.max(0, absentDeadline - now);
+      const graceMins = Math.floor(remainingGraceMs / 60000);
+      const graceSecs = Math.floor((remainingGraceMs % 60000) / 1000);
+
+      return {
+        isOverdue: true,
+        isLocked: false,
+        status: "OVERDUE",
+        text: `Report overdue by ${overdueMins}m (${graceMins}m ${graceSecs}s until Absent)`,
+        overdueMins,
+        graceMins
+      };
     }
 
     const mins = Math.floor(diff / 60000);
     const secs = Math.floor((diff % 60000) / 1000);
-    return { isOverdue: false, text: `Next report in ${mins}m ${secs}s` };
+    return {
+      isOverdue: false,
+      isLocked: false,
+      status: "DUE",
+      text: `Next report in ${mins}m ${secs}s`
+    };
   };
 
   // COMPUTED METRICS FOR ADMIN MONITORING
@@ -518,7 +563,7 @@ export default function TaskManagement() {
 
       await submitHourlyReport(payload);
 
-      // Reset the 5-minute cycle to count fresh 5 minutes from now for this specific task
+      // Reset the 30-minute cycle to count fresh 30 minutes from now for this specific task
       const todayStr = new Date().toISOString().split("T")[0];
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -531,13 +576,14 @@ export default function TaskManagement() {
         ...t,
         lastReportedAt: nowIso,
         last_reported_at: nowIso,
+        overdue: false,
         slaPenaltyApplied: false,
         sla_penalty_applied: false,
         isAttendanceLocked: false,
         attendanceStatus: "present"
       } : t)));
 
-      showToast("Progress report submitted successfully! Timer reset for 5 minutes.", "success");
+      showToast("Progress report submitted successfully! Timer reset for 30 minutes.", "success");
       setShowHourlyReportModal(false);
       setReportWorkCompleted("");
       setReportPendingWork("");
@@ -673,7 +719,7 @@ export default function TaskManagement() {
               onClick={() => {
                 const unpenalizedTasks = tasks.filter(t => !t.completed && !t.slaPenaltyApplied && !t.sla_penalty_applied);
                 if (unpenalizedTasks.length === 0 && tasks.some(t => !t.completed)) {
-                  showToast("Reporting is locked: all active tasks have missed reports (> 5m). Please contact Admin to unlock.", "warning");
+                  showToast("Reporting is locked: all active tasks have missed reports (> 60m). Please contact Admin to unlock.", "warning");
                   return;
                 }
                 const availableTasks = unpenalizedTasks.filter(t => {
@@ -1177,7 +1223,7 @@ export default function TaskManagement() {
                           </div>
 
                           <div>
-                            <span className="text-[10px] font-bold text-text-mut uppercase block">Hourly Report</span>
+                            <span className="text-[10px] font-bold text-text-mut uppercase block">Progress Report</span>
                             {isDeadlineFinished ? (
                               <span className="text-xs font-bold text-amber-500 flex items-center gap-1 mt-0.5">
                                 <Lock size={11} /> Locked (Deadline passed)
@@ -1187,11 +1233,18 @@ export default function TaskManagement() {
                                 <Lock size={11} /> Locked (Absent Penalty)
                               </span>
                             ) : nextReport ? (
-                              <span className={`text-xs font-bold block ${nextReport.isOverdue ? "text-red-500 font-extrabold" : "text-blue-500"}`}>
-                                {nextReport.text}
-                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {nextReport.isOverdue && !nextReport.isLocked && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-500/15 text-amber-500 border border-amber-500/30">
+                                    OVERDUE
+                                  </span>
+                                )}
+                                <span className={`text-xs font-bold block ${nextReport.isOverdue ? "text-amber-500 font-extrabold" : "text-blue-500"}`}>
+                                  {nextReport.text}
+                                </span>
+                              </div>
                             ) : (
-                              <span className="text-xs font-bold text-text-sec">Due every 5m</span>
+                              <span className="text-xs font-bold text-text-sec">Due every 30m</span>
                             )}
                           </div>
                         </div>
@@ -1208,7 +1261,7 @@ export default function TaskManagement() {
                         {isPenalized && (
                           <div className="mb-3 p-2.5 bg-red-500/10 border border-red-500/20 rounded-[12px] flex items-center gap-2 text-[11px] text-red-500 font-semibold">
                             <ShieldAlert size={14} className="flex-shrink-0" />
-                            <span>Task and reporting are locked: progress report was overdue for &gt; 5 minutes. Attendance has been marked Absent and automatically checked out. Contact your Administrator to unlock.</span>
+                            <span>Task and reporting are locked: progress report was not submitted within 60 minutes (30m interval + 30m overdue grace). Attendance has been marked Absent and automatically checked out. Contact your Administrator to unlock.</span>
                           </div>
                         )}
 
@@ -1221,7 +1274,7 @@ export default function TaskManagement() {
                                 return;
                               }
                               if (isPenalized) {
-                                showToast("Reporting is locked: progress report was overdue for > 5m and attendance was marked Absent & checked out. Please contact Admin.", "warning");
+                                showToast("Reporting is locked: progress report was not submitted within 60 minutes. Attendance was marked Absent and checked out. Please contact Admin.", "warning");
                                 return;
                               }
                               setSelectedTask(task);
@@ -1236,7 +1289,7 @@ export default function TaskManagement() {
                                   ? "bg-red-500/10 text-red-400/70 border border-red-500/20 cursor-not-allowed opacity-60"
                                   : "bg-brand-primary/10 text-brand-primary hover:bg-brand-primary hover:text-white rounded-[10px] text-xs font-bold transition-all cursor-pointer"
                             }`}
-                            title={isDeadlineFinished ? "Task deadline has finished. Reporting is locked." : isPenalized ? "Reporting locked: attendance marked Absent." : "Submit Hourly Report"}
+                            title={isDeadlineFinished ? "Task deadline has finished. Reporting is locked." : isPenalized ? "Reporting locked: attendance marked Absent." : "Submit Progress Report"}
                           >
                             {isDeadlineFinished ? <Lock size={13} /> : isPenalized ? <Lock size={13} /> : <Send size={13} />}
                             {isDeadlineFinished ? "Deadline Expired (Locked)" : isPenalized ? "Reporting Locked (Absent)" : "Submit Hourly Report"}
@@ -1740,7 +1793,7 @@ export default function TaskManagement() {
               </div>
 
               <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-[12px] text-[11px] text-amber-600 font-medium">
-                <strong>Continuous Compliance Rule:</strong> You must submit a progress report every 5 minutes. If a report is overdue for 5 minutes, your attendance will be locked as Absent and automatically checked out.
+                <strong>Continuous Compliance Rule:</strong> You must submit a task progress report every 30 minutes. If a report is not submitted within 30 minutes, it becomes Overdue with a 30-minute grace period. If still not submitted after 60 minutes total, your attendance will be automatically marked Absent and checked out.
               </div>
 
               <div className="flex justify-end gap-3 pt-3">

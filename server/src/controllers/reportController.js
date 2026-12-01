@@ -433,6 +433,17 @@ export const createTaskReport = async (req, res) => {
       [id, taskId || null, userId, targetCompanyId, text, Number(timeSpentMinutes || 0)]
     );
 
+    if (taskId) {
+      await query(
+        `UPDATE tasks SET last_reported_at = NOW(), sla_penalty_applied = FALSE, overdue = FALSE, updated_at = NOW() WHERE id = $1`,
+        [taskId]
+      ).catch(() => {});
+      await query(
+        `UPDATE attendance SET last_hourly_report_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND date = CURRENT_DATE`,
+        [userId]
+      ).catch(() => {});
+    }
+
     const row = result.rows[0];
     const submittedStr = row.submitted_at instanceof Date ? row.submitted_at.toISOString() : (row.submitted_at ? String(row.submitted_at) : new Date().toISOString());
     const reportPayload = {
@@ -560,7 +571,25 @@ export const submitHourlyReport = async (req, res) => {
       attendance = updated.rows[0];
     }
 
-    // If taskId is provided, verify task deadline and auto-unblock if extended by admin
+    // If attendance or task is locked due to SLA penalty (> 60m missed reports), block reporting
+    if (attendance && attendance.is_admin_locked) {
+      return res.status(403).json({
+        error: "Reporting is locked because your attendance was marked absent due to SLA penalty (>60m). Please contact Admin to unlock.",
+        locked: true
+      });
+    }
+
+    if (taskId) {
+      const taskCheck = await query("SELECT sla_penalty_applied FROM tasks WHERE id = $1", [taskId]);
+      if (taskCheck.rows.length > 0 && taskCheck.rows[0].sla_penalty_applied) {
+        return res.status(403).json({
+          error: "Reporting is locked because this task was marked absent due to SLA penalty (>60m). Please contact Admin to unlock.",
+          locked: true
+        });
+      }
+    }
+
+    // If taskId is provided, verify task deadline
     if (taskId) {
       const tRes = await query("SELECT * FROM tasks WHERE id = $1", [taskId]);
       if (tRes.rows.length > 0) {
@@ -590,49 +619,13 @@ export const submitHourlyReport = async (req, res) => {
             ? nowMs > exactDeadline.getTime()
             : (t.deadline ? nowMs > exactDeadline.getTime() : nowMs > new Date(exactDeadline).setUTCHours(23, 59, 59, 999));
 
-          if (!isOverdue) {
-            // Admin extended deadline: auto-unblock reporting and restore attendance!
-            await query(
-              `UPDATE attendance
-               SET status = 'present',
-                   is_admin_locked = FALSE,
-                   penalty_status = NULL,
-                   penalty_reason = NULL,
-                   updated_at = NOW()
-               WHERE user_id = $1 AND (date >= CURRENT_DATE - INTERVAL '1 day')`,
-              [userId]
-            );
-            if (attendance) {
-              attendance.is_admin_locked = false;
-              attendance.status = "present";
-            }
-            // Clear task penalty flag and overdue state
-            await query("UPDATE tasks SET sla_penalty_applied = FALSE, overdue = FALSE WHERE id = $1", [taskId]);
-          } else if (req.user?.role !== "admin") {
+          if (isOverdue && req.user?.role !== "admin") {
             return res.status(403).json({
               error: "Task deadline has finished. Progress reporting is locked for this task.",
               locked: true
             });
           }
         }
-      }
-    }
-
-    // If attendance is locked due to SLA penalty, check if THIS specific task is penalized
-    if (attendance && attendance.is_admin_locked) {
-      if (taskId) {
-        const taskCheck = await query("SELECT sla_penalty_applied FROM tasks WHERE id = $1", [taskId]);
-        if (taskCheck.rows.length > 0 && taskCheck.rows[0].sla_penalty_applied) {
-          return res.status(403).json({
-            error: "Reporting is locked because this task was marked absent due to SLA penalty (>10m). Please contact Admin to unlock.",
-            locked: true
-          });
-        }
-      } else {
-        return res.status(403).json({
-          error: "Reporting is locked because your attendance was marked absent due to SLA penalty. Please contact Admin to unlock.",
-          locked: true
-        });
       }
     }
 
@@ -671,14 +664,14 @@ export const submitHourlyReport = async (req, res) => {
 
     if (taskId) {
       await query(
-        "UPDATE tasks SET last_reported_at = NOW(), sla_penalty_applied = FALSE, updated_at = NOW() WHERE id = $1",
+        "UPDATE tasks SET last_reported_at = NOW(), sla_penalty_applied = FALSE, overdue = FALSE, updated_at = NOW() WHERE id = $1",
         [taskId]
       );
       const trId = "tr_" + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
       await query(
         `INSERT INTO task_reports (id, task_id, user_id, company_id, content, time_spent_minutes, submitted_at)
          VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-        [trId, taskId, userId, companyId, actualWorkCompleted, 60]
+        [trId, taskId, userId, companyId, actualWorkCompleted, 30]
       ).catch(() => {});
 
       // Check if user has any remaining penalized active tasks
@@ -725,7 +718,7 @@ export const submitHourlyReport = async (req, res) => {
           await sendNotificationOnce({
             userId: admin.id,
             title: "New Task Update",
-            message: `${employeeName} submitted an hourly update for "${targetTitle}".`,
+            message: `${employeeName} submitted a progress report for "${targetTitle}".`,
             type: "info",
             link: "/task-management",
             io,

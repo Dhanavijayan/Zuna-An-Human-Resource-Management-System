@@ -765,6 +765,7 @@ export const adminRevertPenalty = async (req, res) => {
       await query(
         `UPDATE tasks
          SET sla_penalty_applied = FALSE,
+             overdue = FALSE,
              last_reported_at = NOW(),
              updated_at = NOW(),
              metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{unlockedAt}', to_jsonb($2::text))
@@ -773,10 +774,11 @@ export const adminRevertPenalty = async (req, res) => {
       );
     }
 
-    // Clear penalty on all active tasks of this employee and restart 5-min reporting timer from now
+    // Clear penalty on all active tasks of this employee and restart 30-min reporting timer from now
     const allRes = await query(
       `UPDATE tasks
        SET sla_penalty_applied = FALSE,
+           overdue = FALSE,
            last_reported_at = NOW(),
            updated_at = NOW(),
            metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{unlockedAt}', to_jsonb($2::text))

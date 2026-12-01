@@ -140,10 +140,10 @@ describe("Task SLA & Hourly Report Compliance Engine Test Suite", () => {
       [attId, testEmp.id, testCompany, today]
     );
 
-    // Seed task assigned 1 hour and 15 minutes ago, never viewed
+    // Seed task assigned 20 minutes ago (within 30m reporting interval), never viewed
     await query(
       `INSERT INTO tasks (id, company_id, title, assigned_to, created_by, status, viewed_at, sla_penalty_applied, assigned_at, created_at)
-       VALUES ($1, $2, 'Critical Client Bug', $3, $4, 'new', NULL, FALSE, NOW() - INTERVAL '1 hour 15 minutes', NOW() - INTERVAL '1 hour 15 minutes')`,
+       VALUES ($1, $2, 'Critical Client Bug', $3, $4, 'new', NULL, FALSE, NOW() - INTERVAL '20 minutes', NOW() - INTERVAL '20 minutes')`,
       [taskId, testCompany, testEmp.id, testAdmin.id]
     );
 
@@ -183,79 +183,243 @@ describe("Task SLA & Hourly Report Compliance Engine Test Suite", () => {
     assert.strictEqual(body.attendance.penalty_status, null);
   });
 
-  it("5. Missed hourly report > 2 hours -> Auto marks Absent and locks reporting", async () => {
+  it("5. Scenario 1 (Within 30 minutes): Report Due -> Attendance is NOT marked Absent", async () => {
     const today = new Date().toISOString().split("T")[0];
-    const attId = "att_hourly_test_" + Date.now();
+    const attId = "att_s1_test_" + Date.now();
+    const taskId = "task_s1_" + Date.now();
 
-    // Ensure clean state for today
     await query("DELETE FROM tasks WHERE company_id = $1", [testCompany]);
     await query("DELETE FROM hourly_reports WHERE user_id = $1 AND report_date = $2", [testEmp.id, today]);
     await query("DELETE FROM attendance WHERE user_id = $1 AND date = $2", [testEmp.id, today]);
+    await query("DELETE FROM notifications WHERE user_id IN ($1, $2)", [testEmp.id, testAdmin.id]);
 
-    // Seed an active task for the employee so progress reporting is required
+    // Task assigned 15 minutes ago (< 30 minutes reporting interval)
     await query(
       `INSERT INTO tasks (id, company_id, title, assigned_to, created_by, status, viewed_at, assigned_at, created_at)
-       VALUES ($1, $2, 'Active Sprint Task', $3, $4, 'in_progress', NOW() - INTERVAL '3 hours', NOW() - INTERVAL '3 hours', NOW() - INTERVAL '3 hours')`,
-      ["task_hourly_test_" + Date.now(), testCompany, testEmp.id, testAdmin.id]
+       VALUES ($1, $2, 'Sprint Task S1', $3, $4, 'in_progress', NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '15 minutes')`,
+      [taskId, testCompany, testEmp.id, testAdmin.id]
     );
 
-    // Check in 2 hours and 30 minutes ago with NO hourly report submitted
+    // Employee checked in 15 minutes ago
     await query(
       `INSERT INTO attendance (id, user_id, company_id, date, status, check_in, is_admin_locked)
-       VALUES ($1, $2, $3, $4, 'present', NOW() - INTERVAL '2 hours 30 minutes', FALSE)`,
+       VALUES ($1, $2, $3, $4, 'present', NOW() - INTERVAL '15 minutes', FALSE)`,
       [attId, testEmp.id, testCompany, today]
     );
 
-    // Run compliance check for testCompany
-    const reportCheck = await checkComplianceNow(null, testCompany);
-    assert.strictEqual(reportCheck.penaltyCount, 1, "Should catch exactly 1 missed hourly report violation");
+    const check = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check.penaltyCount, 0, "No penalties should be applied within the first 30 minutes");
 
-    // Verify attendance is marked Absent and locked
+    // Attendance remains present and not locked
+    const attRow = await query("SELECT * FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(attRow.rows[0].status, "present");
+    assert.strictEqual(attRow.rows[0].is_admin_locked, false);
+
+    // Task is not overdue and not penalized
+    const taskRow = await query("SELECT * FROM tasks WHERE id = $1", [taskId]);
+    assert.strictEqual(Boolean(taskRow.rows[0].overdue), false);
+    assert.strictEqual(Boolean(taskRow.rows[0].sla_penalty_applied), false);
+  });
+
+  it("6. Scenario 2 (30-60 minutes Overdue Period): Status becomes OVERDUE, NOT marked Absent at 30m, report accepted and resets timer", async () => {
+    const today = new Date().toISOString().split("T")[0];
+    const attId = "att_s2_test_" + Date.now();
+    const taskId = "task_s2_" + Date.now();
+
+    await query("DELETE FROM tasks WHERE company_id = $1", [testCompany]);
+    await query("DELETE FROM hourly_reports WHERE user_id = $1 AND report_date = $2", [testEmp.id, today]);
+    await query("DELETE FROM attendance WHERE user_id = $1 AND date = $2", [testEmp.id, today]);
+    await query("DELETE FROM notifications WHERE user_id IN ($1, $2)", [testEmp.id, testAdmin.id]);
+
+    // Task assigned 45 minutes ago (in the 30-60 minute overdue grace period)
+    await query(
+      `INSERT INTO tasks (id, company_id, title, assigned_to, created_by, status, viewed_at, assigned_at, created_at)
+       VALUES ($1, $2, 'Sprint Task S2', $3, $4, 'in_progress', NOW() - INTERVAL '45 minutes', NOW() - INTERVAL '45 minutes', NOW() - INTERVAL '45 minutes')`,
+      [taskId, testCompany, testEmp.id, testAdmin.id]
+    );
+
+    // Employee checked in 45 minutes ago
+    await query(
+      `INSERT INTO attendance (id, user_id, company_id, date, status, check_in, is_admin_locked)
+       VALUES ($1, $2, $3, $4, 'present', NOW() - INTERVAL '45 minutes', FALSE)`,
+      [attId, testEmp.id, testCompany, today]
+    );
+
+    const check = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check.penaltyCount, 0, "Must NOT mark absent at the 30-minute mark or during overdue grace period");
+    assert.strictEqual(check.remindersCount, 2, "Must send 1 notification to employee and 1 to admin at 30m overdue");
+
+    const empNotifs = await query("SELECT * FROM notifications WHERE user_id = $1", [testEmp.id]);
+    const adminNotifs = await query("SELECT * FROM notifications WHERE user_id = $1", [testAdmin.id]);
+    assert.strictEqual(empNotifs.rows.length, 1, "Employee must receive exactly 1 overdue notification in this 30m cycle");
+    assert.strictEqual(adminNotifs.rows.length, 1, "Admin must receive exactly 1 overdue notification in this 30m cycle");
+
+    // Second supervisor tick in the same 30-60m cycle must NOT spam duplicate notifications
+    const checkSecondTick = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(checkSecondTick.remindersCount, 0, "Repeat tick in same cycle must not send duplicate reminders");
+
+    // Attendance must NOT be marked Absent
+    const attRow = await query("SELECT * FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(attRow.rows[0].status, "present", "Attendance must stay present during 30m overdue grace period");
+    assert.strictEqual(attRow.rows[0].is_admin_locked, false, "Attendance must NOT be locked during overdue grace period");
+
+    // Task report status should be marked OVERDUE
+    const taskRow = await query("SELECT * FROM tasks WHERE id = $1", [taskId]);
+    assert.strictEqual(Boolean(taskRow.rows[0].overdue), true, "Report status must be OVERDUE");
+    assert.strictEqual(Boolean(taskRow.rows[0].sla_penalty_applied), false, "SLA penalty must not be applied yet");
+
+    // Employee submits report during this 30-minute overdue period: ACCEPT REPORT and do NOT mark Absent
+    const submitRes = await fetch(`${baseUrl}/reports/hourly`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({
+        taskId,
+        workCompleted: "Completed feature implementation during overdue grace period",
+        progressPercentage: 60,
+        pendingWork: "Writing unit tests"
+      })
+    });
+    assert.strictEqual(submitRes.status, 201, "Report submitted during overdue grace period must be accepted");
+
+    // Verify attendance is STILL present and NOT absent
+    const attAfter = await query("SELECT * FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(attAfter.rows[0].status, "present", "Attendance must NOT be marked absent after submitting report in grace period");
+    assert.strictEqual(attAfter.rows[0].is_admin_locked, false);
+
+    // Verify task overdue is cleared and last_reported_at is updated (timer reset for next 30m cycle)
+    const taskAfter = await query("SELECT * FROM tasks WHERE id = $1", [taskId]);
+    assert.strictEqual(Boolean(taskAfter.rows[0].overdue), false, "Overdue flag must be reset after report submission");
+    assert.ok(taskAfter.rows[0].last_reported_at, "last_reported_at must be populated to reset reporting cycle");
+  });
+
+  it("7. Scenario 3 (After 60 minutes): Automatically marks ABSENT and locks reporting; idempotent check", async () => {
+    const today = new Date().toISOString().split("T")[0];
+    const attId = "att_s3_test_" + Date.now();
+    const taskId = "task_s3_" + Date.now();
+
+    await query("DELETE FROM tasks WHERE company_id = $1", [testCompany]);
+    await query("DELETE FROM hourly_reports WHERE user_id = $1 AND report_date = $2", [testEmp.id, today]);
+    await query("DELETE FROM attendance WHERE user_id = $1 AND date = $2", [testEmp.id, today]);
+    await query("DELETE FROM notifications WHERE user_id IN ($1, $2)", [testEmp.id, testAdmin.id]);
+
+    // Task assigned 65 minutes ago (exceeding total 60-minute deadline)
+    await query(
+      `INSERT INTO tasks (id, company_id, title, assigned_to, created_by, status, viewed_at, assigned_at, created_at)
+       VALUES ($1, $2, 'Sprint Task S3', $3, $4, 'in_progress', NOW() - INTERVAL '65 minutes', NOW() - INTERVAL '65 minutes', NOW() - INTERVAL '65 minutes')`,
+      [taskId, testCompany, testEmp.id, testAdmin.id]
+    );
+
+    // Checked in 65 minutes ago with no report submitted
+    await query(
+      `INSERT INTO attendance (id, user_id, company_id, date, status, check_in, is_admin_locked)
+       VALUES ($1, $2, $3, $4, 'present', NOW() - INTERVAL '65 minutes', FALSE)`,
+      [attId, testEmp.id, testCompany, today]
+    );
+
+    // Run compliance check: must automatically mark Absent
+    const check = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check.penaltyCount, 1, "Must trigger absent penalty after total 60 minutes");
+
+    // Verify attendance is marked Absent, locked, and auto-checked out
     const attRow = await query("SELECT * FROM attendance WHERE id = $1", [attId]);
     assert.strictEqual(attRow.rows[0].status, "absent");
     assert.strictEqual(attRow.rows[0].penalty_status, "missed_hourly_report_penalty");
     assert.strictEqual(attRow.rows[0].is_admin_locked, true);
+    assert.strictEqual(attRow.rows[0].auto_checked_out, true);
 
-    // Employee tries to submit hourly report while locked -> 403 Forbidden
+    // Verify task has SLA penalty applied
+    const taskRow = await query("SELECT * FROM tasks WHERE id = $1", [taskId]);
+    assert.strictEqual(Boolean(taskRow.rows[0].sla_penalty_applied), true);
+
+    // Verify subsequent check does NOT duplicate penalty or attendance entries
+    const checkAgain = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(checkAgain.penaltyCount, 0, "Subsequent check must be idempotent and not duplicate penalties");
+    const attCount = await query("SELECT COUNT(*)::int as count FROM attendance WHERE user_id = $1 AND date = $2", [testEmp.id, today]);
+    assert.strictEqual(attCount.rows[0].count, 1, "Attendance must have exactly 1 record (no duplicate entries)");
+
+    // Locked employee cannot submit without admin resolution
     const submitFail = await fetch(`${baseUrl}/reports/hourly`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
       body: JSON.stringify({
-        workCompleted: "Trying to submit late report",
-        progressPercentage: 40,
-        pendingWork: "More testing"
+        taskId,
+        workCompleted: "Attempting late report after lock",
+        progressPercentage: 50,
+        pendingWork: "None"
       })
     });
-    assert.strictEqual(submitFail.status, 403);
-    const submitFailBody = await submitFail.json();
-    assert.strictEqual(submitFailBody.locked, true);
-
-    // Admin resolves penalty
-    await fetch(`${baseUrl}/attendance/${attId}/revert-penalty`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ resolutionNotes: "Granted exception" })
-    });
-
-    // Employee can now submit hourly report successfully
-    const submitOk = await fetch(`${baseUrl}/reports/hourly`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
-      body: JSON.stringify({
-        workCompleted: "Completed module integration and tests",
-        progressPercentage: 85,
-        pendingWork: "Final documentation",
-        issuesBlockers: "None"
-      })
-    });
-    assert.strictEqual(submitOk.status, 201);
-    const repData = await submitOk.json();
-    assert.ok(repData.id);
-    assert.strictEqual(repData.work_completed, "Completed module integration and tests");
-    assert.strictEqual(repData.progress_percentage, 85);
+    assert.strictEqual(submitFail.status, 403, "Locked employee must be blocked from reporting");
   });
 
-  it("6. Employee without any active tasks -> is NOT penalized and remains Present without notifications", async () => {
+  it("8. Scenario 4: Subsequent reporting cycles enforce the exact same 30m / 30m / 60m logic", async () => {
+    const today = new Date().toISOString().split("T")[0];
+    const attId = "att_subsequent_" + Date.now();
+    const taskId = "task_subsequent_" + Date.now();
+
+    await query("DELETE FROM tasks WHERE company_id = $1", [testCompany]);
+    await query("DELETE FROM hourly_reports WHERE user_id = $1 AND report_date = $2", [testEmp.id, today]);
+    await query("DELETE FROM attendance WHERE user_id = $1 AND date = $2", [testEmp.id, today]);
+    await query("DELETE FROM notifications WHERE user_id IN ($1, $2)", [testEmp.id, testAdmin.id]);
+
+    // Seed notifications from Cycle 1 (80 minutes ago) to prove Cycle 2 notifies again after report reset
+    await query(
+      `INSERT INTO notifications (id, user_id, title, message, type, read, link, created_at)
+       VALUES
+         ($1, $3, 'Task Progress Report Overdue: Multi-Cycle Task', 'Cycle 1 overdue', 'warning', FALSE, '/task-management', NOW() - INTERVAL '80 minutes'),
+         ($2, $4, 'Report Overdue (30m): Emp S1 - Multi-Cycle Task', 'Cycle 1 admin overdue', 'warning', FALSE, '/task-management', NOW() - INTERVAL '80 minutes')`,
+      ["notif_c1_emp_" + Date.now(), "notif_c1_adm_" + Date.now(), testEmp.id, testAdmin.id]
+    );
+
+    // Initial check in 2 hours ago
+    await query(
+      `INSERT INTO attendance (id, user_id, company_id, date, status, check_in, is_admin_locked)
+       VALUES ($1, $2, $3, $4, 'present', NOW() - INTERVAL '2 hours', FALSE)`,
+      [attId, testEmp.id, testCompany, today]
+    );
+
+    // Task created 2 hours ago, but report submitted 20 minutes ago (Cycle 2, Period 1)
+    await query(
+      `INSERT INTO tasks (id, company_id, title, assigned_to, created_by, status, viewed_at, assigned_at, last_reported_at, created_at)
+       VALUES ($1, $2, 'Multi-Cycle Task', $3, $4, 'in_progress', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '20 minutes', NOW() - INTERVAL '2 hours')`,
+      [taskId, testCompany, testEmp.id, testAdmin.id]
+    );
+
+    await query(
+      `INSERT INTO hourly_reports (id, company_id, user_id, task_id, report_hour, report_date, summary, work_completed, created_at)
+       VALUES ($1, $2, $3, $4, 1, $5, 'Cycle 1 done', 'Cycle 1 work', NOW() - INTERVAL '20 minutes')`,
+      ["hr_prev_" + Date.now(), testCompany, testEmp.id, taskId, today]
+    );
+
+    // 20 minutes since last report -> within 30m of Cycle 2 -> Not overdue, Not absent
+    const check1 = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check1.penaltyCount, 0);
+    const att1 = await query("SELECT status FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(att1.rows[0].status, "present");
+
+    // Advance last report to 40 minutes ago (Cycle 2, Period 2: Overdue grace period)
+    await query("UPDATE tasks SET last_reported_at = NOW() - INTERVAL '40 minutes', overdue = FALSE WHERE id = $1", [taskId]);
+    await query("UPDATE hourly_reports SET created_at = NOW() - INTERVAL '40 minutes' WHERE task_id = $1", [taskId]);
+
+    const check2 = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check2.penaltyCount, 0, "Still in grace period of Cycle 2, must NOT mark absent");
+    assert.strictEqual(check2.remindersCount, 2, "Cycle 2 at 40m must notify both employee and admin again");
+    const task2 = await query("SELECT overdue FROM tasks WHERE id = $1", [taskId]);
+    assert.strictEqual(Boolean(task2.rows[0].overdue), true, "Cycle 2 must be marked OVERDUE at 40m");
+    const att2 = await query("SELECT status FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(att2.rows[0].status, "present", "Cycle 2 attendance must stay present during overdue grace");
+
+    // Advance last report to 65 minutes ago (Cycle 2, Period 3: Exceeded 60m)
+    await query("UPDATE tasks SET last_reported_at = NOW() - INTERVAL '65 minutes' WHERE id = $1", [taskId]);
+    await query("UPDATE hourly_reports SET created_at = NOW() - INTERVAL '65 minutes' WHERE task_id = $1", [taskId]);
+
+    const check3 = await checkComplianceNow(null, testCompany);
+    assert.strictEqual(check3.penaltyCount, 1, "Cycle 2 after 60m must mark absent");
+    const att3 = await query("SELECT status, is_admin_locked FROM attendance WHERE id = $1", [attId]);
+    assert.strictEqual(att3.rows[0].status, "absent");
+    assert.strictEqual(att3.rows[0].is_admin_locked, true);
+  });
+
+  it("9. Employee without any active tasks -> is NOT penalized and remains Present without notifications", async () => {
     const today = new Date().toISOString().split("T")[0];
     const attId = "att_no_task_test_" + Date.now();
 

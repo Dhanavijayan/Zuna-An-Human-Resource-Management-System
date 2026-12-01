@@ -1903,8 +1903,8 @@ export default function UserDashboard() {
                   <button
                     type="submit"
                     className={`py-2.5 px-6 text-white text-xs font-bold rounded-[12px] transition-colors ${isLeaveOverlapping
-                        ? "bg-slate-400 cursor-not-allowed opacity-60"
-                        : "bg-brand-primary hover:bg-brand-hover cursor-pointer"
+                      ? "bg-slate-400 cursor-not-allowed opacity-60"
+                      : "bg-brand-primary hover:bg-brand-hover cursor-pointer"
                       }`}
                     disabled={actionLoading || isLeaveOverlapping}
                     title={isLeaveOverlapping ? "You already have a leave request for some of these dates. Please select a different date range." : ""}
@@ -2042,8 +2042,8 @@ export default function UserDashboard() {
                           key={p}
                           onClick={() => setLeavesPage(p)}
                           className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${leavesPage === p
-                              ? "bg-brand-primary border-brand-primary text-white"
-                              : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
+                            ? "bg-brand-primary border-brand-primary text-white"
+                            : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
                             }`}
                         >
                           {p}
@@ -2491,10 +2491,10 @@ export default function UserDashboard() {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
           <div className="flex items-center gap-2">
             <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${isAttendanceLocked ? "bg-red-500 animate-pulse" :
-                !isCheckedIn && !isCheckedOut && !isOnBreak ? "bg-slate-400" :
-                  isCheckedIn ? "bg-brand-success animate-pulse" :
-                    isOnBreak ? "bg-brand-warning animate-pulse" :
-                      "bg-brand-primary"
+              !isCheckedIn && !isCheckedOut && !isOnBreak ? "bg-slate-400" :
+                isCheckedIn ? "bg-brand-success animate-pulse" :
+                  isOnBreak ? "bg-brand-warning animate-pulse" :
+                    "bg-brand-primary"
               }`} />
             <span className="text-sm font-extrabold text-text-main">
               {isAttendanceLocked ? (todayLog?.auto_checked_out ? "Auto Checked Out (Absent)" : "Marked Absent (Locked)") :
@@ -2526,9 +2526,9 @@ export default function UserDashboard() {
         <div className="w-full h-3 bg-bg-base rounded-full overflow-hidden border border-border-card">
           <div
             className={`h-full rounded-full transition-all duration-700 ease-in-out relative overflow-hidden ${shiftProgressPercent >= 100 ? "bg-brand-success" :
-                isOnBreak ? "bg-brand-warning" :
-                  isCheckedIn ? "bg-brand-primary" :
-                    "bg-slate-400"
+              isOnBreak ? "bg-brand-warning" :
+                isCheckedIn ? "bg-brand-primary" :
+                  "bg-slate-400"
               }`}
             style={{ width: `${Math.max(shiftProgressPercent > 0 ? 2 : 0, shiftProgressPercent)}%` }}
           >
@@ -2571,7 +2571,7 @@ export default function UserDashboard() {
                   {todayLog?.penalty_status === "unseen_task_penalty"
                     ? <>You did not acknowledge an assigned task within 10 minutes. Your attendance has been marked <strong className="text-red-500">Absent</strong> and check-in is locked for today.</>
                     : todayLog?.penalty_status === "missed_hourly_report_penalty"
-                      ? <>You missed submitting required progress reports (report overdue for &gt; 5 mins). Your attendance has been marked <strong className="text-red-500">Absent</strong>, locked, and shift automatically checked out.</>
+                      ? <>You missed submitting required progress reports (report overdue for &gt; 30 mins, 60 mins total). Your attendance has been marked <strong className="text-red-500">Absent</strong>, locked, and shift automatically checked out.</>
                       : <>Your attendance has been marked <strong className="text-red-500">Absent</strong> and check-in is locked for today.</>}
                 </p>
                 {todayLog?.penalty_reason && (

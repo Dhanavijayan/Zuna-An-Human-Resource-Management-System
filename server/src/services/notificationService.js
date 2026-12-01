@@ -18,12 +18,20 @@ export const sendNotificationOnce = async (arg1, arg2) => {
     type = "info",
     link = "",
     io = null,
-    activityType = null, // "task_assigned" | "task_deadline_completed" | "absent_penalty" | "report_reminder" | "admin_absent_alert" | "general"
+    activityType = null, // "task_assigned" | "task_deadline_completed" | "absent_penalty" | "report_reminder" | "admin_report_overdue" | "admin_absent_alert" | "general"
     entityId = null,     // e.g. taskId, employeeId
     taskTitle = null,    // e.g. title of task for precise matching
+    sinceTimestamp = null, // cycle baseline Date/ISO/ms: deduplicate within current cycle only
     windowHours = 12
   } = options;
   if (!userId || !title || !message) return null;
+
+  const cycleSinceDate = sinceTimestamp
+    ? new Date(sinceTimestamp)
+    : new Date(Date.now() - Math.max(1, windowHours) * 60 * 60 * 1000);
+  const validCycleSince = !isNaN(cycleSinceDate.getTime())
+    ? cycleSinceDate
+    : new Date(Date.now() - Math.max(1, windowHours) * 60 * 60 * 1000);
 
   try {
     let duplicateCheckQuery = "";
@@ -80,10 +88,11 @@ export const sendNotificationOnce = async (arg1, arg2) => {
       duplicateCheckParams = [userId, taskPattern];
 
     } else if (
-      activityType === "absent_penalty" || 
+      activityType === "absent_penalty" ||
+      activityType === "auto_checkout_penalty" ||
       lowerTitle.includes("marked absent")
     ) {
-      // Exactly ONE notification per absent event today
+      // Exactly ONE absent notification per cycle/event
       duplicateCheckQuery = `
         SELECT id, title, message, created_at FROM notifications 
         WHERE user_id = $1 
@@ -91,52 +100,54 @@ export const sendNotificationOnce = async (arg1, arg2) => {
             title ILIKE 'Attendance Marked Absent%' OR 
             title ILIKE '%Marked Absent%'
           )
-          AND created_at >= (NOW() - INTERVAL '12 hours')
+          AND created_at >= $2
         ORDER BY created_at DESC
         LIMIT 1
       `;
-      duplicateCheckParams = [userId];
+      duplicateCheckParams = [userId, validCycleSince];
 
     } else if (
-      activityType === "report_reminder" || 
-      lowerTitle.includes("report due") || 
-      lowerTitle.includes("hourly report")
+      activityType === "report_reminder" ||
+      activityType === "admin_report_overdue" ||
+      lowerTitle.includes("report due") ||
+      lowerTitle.includes("hourly report") ||
+      lowerTitle.includes("report overdue")
     ) {
-      // At most ONE progress report reminder per task / shift
-      const cleanEntity = entityId ? `%${entityId}%` : `%${message.substring(0, 25)}%`;
+      // Exactly ONE overdue/reminder notification per task per 30-minute reporting cycle
       duplicateCheckQuery = `
         SELECT id, title, message, created_at FROM notifications 
         WHERE user_id = $1 
-          AND (
-            title ILIKE '%Report Due%' OR 
-            title ILIKE '%Hourly Report%'
-          )
-          AND (message LIKE $2 OR created_at >= (NOW() - INTERVAL '12 hours'))
+          AND title = $2
+          AND created_at >= $3
         ORDER BY created_at DESC
         LIMIT 1
       `;
-      duplicateCheckParams = [userId, cleanEntity];
+      duplicateCheckParams = [userId, title, validCycleSince];
 
     } else if (
-      activityType === "admin_absent_alert" || 
-      lowerTitle.includes("missed report alert") || 
-      lowerTitle.includes("employee marked absent")
+      activityType === "admin_absent_alert" ||
+      activityType === "admin_checkout_alert" ||
+      lowerTitle.includes("missed report alert") ||
+      lowerTitle.includes("employee marked absent") ||
+      lowerTitle.includes("employee absent")
     ) {
-      // Exactly ONE absent alert per employee to this admin today
-      const empPattern = entityId ? `%${entityId}%` : `%${message.substring(0, 25)}%`;
+      // Exactly ONE absent alert per employee/task per cycle to this admin
+      const taskPattern = taskTitle ? `%${taskTitle}%` : `%${title.substring(0, 20)}%`;
       duplicateCheckQuery = `
         SELECT id, title, message, created_at FROM notifications 
         WHERE user_id = $1 
           AND (
             title ILIKE 'Employee Marked Absent%' OR 
+            title ILIKE 'Employee Absent%' OR
             title ILIKE 'Missed Report Alert%' OR 
             title ILIKE 'Missed Task Report%'
           )
-          AND (message LIKE $2 OR created_at >= (NOW() - INTERVAL '12 hours'))
+          AND (message LIKE $2 OR title LIKE $2)
+          AND created_at >= $3
         ORDER BY created_at DESC
         LIMIT 1
       `;
-      duplicateCheckParams = [userId, empPattern];
+      duplicateCheckParams = [userId, taskPattern, validCycleSince];
 
     } else {
       // General Deduplication: Same title/message within deduplication window

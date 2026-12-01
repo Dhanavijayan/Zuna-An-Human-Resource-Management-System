@@ -155,7 +155,7 @@ export const createTask = async (req, res) => {
     // Create exactly one in-app notification for the assigned employee
     const io = req.app?.get("io");
     const deadlineText = targetDeadline ? new Date(targetDeadline).toLocaleString() : "Not specified";
-    const notifMessage = `You have been assigned a new task: "${title.trim()}". Deadline: ${deadlineText}. You must open/acknowledge this task within 10 minutes.`;
+    const notifMessage = `You have been assigned a new task: "${title.trim()}". Deadline: ${deadlineText}. Progress reports are required every 30 minutes.`;
 
     await sendNotificationOnce({
       userId: targetAssignee,
@@ -515,7 +515,7 @@ export const completeTask = async (req, res) => {
     // Block employee modifications if this task is locked due to missed reports
     if (req.user?.role !== "admin" && task.assigned_to && task.sla_penalty_applied) {
       return res.status(403).json({
-        error: "Task actions are locked: this task was marked Absent due to missing progress reports (> 10m). Please contact Admin to unlock.",
+        error: "Task actions are locked: this task was marked Absent due to missing progress reports (> 60m). Please contact Admin to unlock.",
         locked: true
       });
     }
